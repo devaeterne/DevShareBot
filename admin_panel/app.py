@@ -7,7 +7,7 @@ import os
 import re
 import sqlite3
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -82,34 +82,59 @@ async def scheduled_delivery():
     with dbconn() as db:
         if setting(db, "enabled", "0") != "1":
             return
-        limit = max(1, min(20, int(setting(db, "batch", "15"))))
+        now = datetime.now(timezone.utc)
+        hour = (now - timedelta(hours=1)).isoformat()
+        day = (now - timedelta(days=1)).isoformat()
+        sent_hour = db.execute("SELECT COUNT(*) FROM delivery_ledger WHERE status IN ('sending','sent','unknown') AND created_at>=?", (hour,)).fetchone()[0]
+        sent_day = db.execute("SELECT COUNT(*) FROM delivery_ledger WHERE status IN ('sending','sent','unknown') AND created_at>=?", (day,)).fetchone()[0]
+        limit = min(10, max(0, 40 - sent_hour), max(0, 50 - sent_day))
+        if not limit:
+            return
         draft_id = setting(db, "active_draft")
         draft = db.execute("SELECT body,media FROM drafts WHERE id=?", (draft_id,)).fetchone()
         if not draft:
+            save_setting(db, "enabled", "0")
             return
         targets = db.execute(
             "SELECT a.id FROM applicants a JOIN consent c ON c.user_id=a.id "
             "WHERE c.active=1 AND NOT EXISTS "
-            "(SELECT 1 FROM history h WHERE h.user_id=a.id AND h.outcome='sent' AND h.details=?) "
-            "ORDER BY a.applied_at LIMIT ?", (f"draft:{draft_id}", limit)).fetchall()
+            "(SELECT 1 FROM delivery_ledger l WHERE l.user_id=a.id) "
+            "AND NOT EXISTS (SELECT 1 FROM history h WHERE h.user_id=a.id AND h.outcome='sent') "
+            "ORDER BY a.applied_at LIMIT ?", (limit,)).fetchall()
     for target in targets:
         uid = target["id"]
+        with dbconn() as db:
+            if setting(db, "enabled", "0") != "1":
+                break
+            consent = db.execute("SELECT active FROM consent WHERE user_id=?", (uid,)).fetchone()
+            if not consent or not consent["active"]:
+                continue
+            try:
+                db.execute("INSERT INTO delivery_ledger(user_id,draft_id,status,created_at) VALUES(?,?,'sending',?)",
+                           (uid, draft_id, datetime.now(timezone.utc).isoformat()))
+            except sqlite3.IntegrityError:
+                continue
         try:
+            user = await client.get_entity(uid)
+            message = personalize(draft["body"], user)
             if draft["media"]:
-                await client.send_file(uid, str(UPLOADS / draft["media"]), caption=personalize(draft["body"], await client.get_entity(uid)))
+                await client.send_file(uid, str(UPLOADS / draft["media"]), caption=message)
             else:
-                await client.send_message(uid, personalize(draft["body"], await client.get_entity(uid)))
+                await client.send_message(uid, message)
             with dbconn() as db:
+                db.execute("UPDATE delivery_ledger SET status='sent' WHERE user_id=?", (uid,))
                 log(db, uid, "sent", f"draft:{draft_id}")
         except FloodWaitError as e:
             with dbconn() as db:
-                log(db, uid, "flood_wait", f"Telegram requested {e.seconds}s wait; campaign paused")
+                db.execute("UPDATE delivery_ledger SET status='unknown' WHERE user_id=?", (uid,))
+                log(db, uid, "flood_wait", f"Telegram requested {e.seconds}s; paused")
                 save_setting(db, "enabled", "0")
             break
         except Exception as e:
             with dbconn() as db:
+                db.execute("UPDATE delivery_ledger SET status='unknown' WHERE user_id=?", (uid,))
                 log(db, uid, "failed", type(e).__name__)
-            # Never retry failures automatically; they require manual review.
+            # Unknown delivery state is never retried automatically.
 
 
 @asynccontextmanager
@@ -123,6 +148,7 @@ async def lifespan(app):
         CREATE TABLE IF NOT EXISTS consent (user_id INTEGER PRIMARY KEY, active INTEGER NOT NULL, received_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, outcome TEXT, details TEXT, created_at TEXT);
         """)
+        db.execute("CREATE TABLE IF NOT EXISTS delivery_ledger (user_id INTEGER PRIMARY KEY, draft_id INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)")
         cols = {row[1] for row in db.execute("PRAGMA table_info(drafts)")}
         if "media" not in cols:
             db.execute("ALTER TABLE drafts ADD COLUMN media TEXT")
@@ -275,13 +301,13 @@ def index(view: str = "dashboard", q: str = "", status: str = "all", notice: str
     campaigns = f"""<div class="split"><section class="panel"><h2>İzinli Mesaj Kampanyası</h2>
         <span class="pill {'good' if active else 'warn'}">{'ÇALIŞIYOR' if active else 'DURDURULDU'}</span>
         <form method="post" action="/campaign"><label>Mesaj şablonu</label><select name="draft_id" required>{options}</select>
-        <label>15 dakikalık parti büyüklüğü</label>
-        <select name="batch"><option value="15" {'selected' if batch=='15' else ''}>15 kişi</option><option value="20" {'selected' if batch=='20' else ''}>20 kişi</option></select>
+        <label>15 dakikalık gönderim üst sınırı</label>
+        <select name="batch"><option value="10" selected>10 kişi (sabit)</option></select>
         <div class="actions"><button name="action" value="save" class="secondary">Ayarları kaydet</button>
         <button name="action" value="start">Kampanyayı başlat</button>
         <button name="action" value="stop" class="danger">Durdur</button></div></form>
         </section><section class="panel"><h2>Güvenlik ve İzinler</h2>
-        <div class="hint">Yalnızca özel sohbetten <b>ONAY</b> yazmış başvuru sahiplerine gönderim yapılır.
+        <div class="hint">Yalnızca özel sohbetten <b>ONAY</b> yazmış başvuru sahiplerine gönderim yapılır. Her kullanıcıya toplu kampanyalardan en fazla bir mesaj gönderilir. 15 dakikada 10, son 1 saatte 40, son 24 saatte 50 üst sınır uygulanır.
         <b>İPTAL</b> yazanlar çıkarılır. Telegram hız ve spam kontrolleri değişkendir; belirlenen hız güvenli gönderim garantisi değildir.</div>
         <p class="muted">İzinli kullanıcı: {consented} · Her başlatmada gönderim açıkça onaylanmalı.</p>
         <p class="muted">FloodWait durumunda kampanya durur. Başarısız gönderimler otomatik tekrarlanmaz.</p></section></div>"""
@@ -418,14 +444,17 @@ async def test(recipient: str = Form(...), body: str = Form(""), draft_id: int =
 
 
 @app.post("/campaign")
-def campaign(action: str = Form(...), draft_id: int = Form(...), batch: int = Form(...)):
-    if action not in ("save", "start", "stop") or batch not in (15, 20):
+def campaign(action: str = Form(...), draft_id: int = Form(0), batch: int = Form(10)):
+    if action not in ("save", "start", "stop") or batch != 10:
         raise HTTPException(400, "Geçersiz ayar")
     with dbconn() as db:
+        if action == "stop":
+            save_setting(db, "enabled", "0")
+            return RedirectResponse("/?view=campaigns", 303)
         if not db.execute("SELECT 1 FROM drafts WHERE id=?", (draft_id,)).fetchone():
             raise HTTPException(400, "Taslak bulunamadı")
         save_setting(db, "active_draft", draft_id)
-        save_setting(db, "batch", batch)
+        save_setting(db, "batch", 10)
         if action == "start":
             if not client:
                 raise HTTPException(503, "Telegram bağlı değil")
