@@ -1,4 +1,5 @@
 import csv
+import asyncio
 import html
 import io
 import secrets
@@ -27,6 +28,7 @@ client = None
 UPLOADS = ROOT / "uploads"
 UPLOADS.mkdir(mode=0o700, exist_ok=True)
 scheduler = AsyncIOScheduler(timezone="UTC")
+delivery_lock = asyncio.Lock()
 
 
 def dbconn():
@@ -77,6 +79,13 @@ def log(db, user_id, outcome, details):
 
 
 async def scheduled_delivery():
+    if delivery_lock.locked():
+        return
+    async with delivery_lock:
+        await _deliver_once()
+
+
+async def _deliver_once():
     if not client or not client.is_connected():
         return
     with dbconn() as db:
@@ -108,7 +117,7 @@ async def scheduled_delivery():
             return
         targets = db.execute(
             "SELECT a.id FROM applicants a JOIN consent c ON c.user_id=a.id "
-            "WHERE c.active=1 AND NOT EXISTS "
+            "WHERE c.active=1 AND EXISTS (SELECT 1 FROM verified_opt_ins v WHERE v.user_id=a.id) AND NOT EXISTS "
             "(SELECT 1 FROM delivery_ledger l WHERE l.user_id=a.id) "
             "AND NOT EXISTS (SELECT 1 FROM history h WHERE h.user_id=a.id AND h.outcome='sent') "
             "ORDER BY a.applied_at LIMIT ?", (limit,)).fetchall()
@@ -117,7 +126,7 @@ async def scheduled_delivery():
         with dbconn() as db:
             if setting(db, "enabled", "0") != "1":
                 break
-            consent = db.execute("SELECT active FROM consent WHERE user_id=?", (uid,)).fetchone()
+            consent = db.execute("SELECT c.active FROM consent c JOIN verified_opt_ins v ON v.user_id=c.user_id WHERE c.user_id=?", (uid,)).fetchone()
             if not consent or not consent["active"]:
                 continue
             try:
@@ -160,6 +169,7 @@ async def lifespan(app):
         CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, outcome TEXT, details TEXT, created_at TEXT);
         """)
         db.execute("CREATE TABLE IF NOT EXISTS delivery_ledger (user_id INTEGER PRIMARY KEY, draft_id INTEGER NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS verified_opt_ins (user_id INTEGER PRIMARY KEY, received_at TEXT NOT NULL)")
         cols = {row[1] for row in db.execute("PRAGMA table_info(drafts)")}
         if "media" not in cols:
             db.execute("ALTER TABLE drafts ADD COLUMN media TEXT")
@@ -185,8 +195,10 @@ async def lifespan(app):
                         db.execute("INSERT INTO consent(user_id,active,received_at) VALUES(?,1,?) "
                                    "ON CONFLICT(user_id) DO UPDATE SET active=1,received_at=excluded.received_at",
                                    (event.sender_id, datetime.now(timezone.utc).isoformat()))
+                        db.execute("INSERT INTO verified_opt_ins(user_id,received_at) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET received_at=excluded.received_at", (event.sender_id, datetime.now(timezone.utc).isoformat()))
                     else:
                         db.execute("UPDATE consent SET active=0 WHERE user_id=?", (event.sender_id,))
+                        db.execute("DELETE FROM verified_opt_ins WHERE user_id=?", (event.sender_id,))
     scheduler.add_job(scheduled_delivery, "interval", minutes=15, id="campaign", max_instances=1, coalesce=True)
     scheduler.start()
     yield
@@ -471,6 +483,7 @@ def campaign(action: str = Form(...), draft_id: int = Form(0), batch: int = Form
                 raise HTTPException(503, "Telegram bağlı değil")
             save_setting(db, "campaign_started_at", datetime.now(timezone.utc).isoformat())
             save_setting(db, "enabled", "1")
+            scheduler.add_job(scheduled_delivery, "date", run_date=datetime.now(timezone.utc), id="campaign-immediate", replace_existing=True)
         elif action == "stop":
             save_setting(db, "enabled", "0")
     return RedirectResponse("/?view=campaigns", 303)
