@@ -101,9 +101,9 @@ async def lifespan(app):
             await client.disconnect()
             client = None
         else:
-            @client.on(events.NewMessage(incoming=True, private=True))
+            @client.on(events.NewMessage(incoming=True))
             async def consent_listener(event):
-                text = (event.raw_text or "").strip().upper()
+                if not event.is_private:\n                    return\n                text = (event.raw_text or "").strip().upper()
                 if text not in ("ONAY", "İPTAL", "IPTAL"):
                     return
                 with dbconn() as db:
