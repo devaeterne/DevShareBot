@@ -4,6 +4,7 @@ import io
 import secrets
 import shutil
 import os
+import re
 import sqlite3
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -47,6 +48,29 @@ def save_setting(db, name, value):
     db.execute("INSERT INTO settings(name,value) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET value=excluded.value", (name, str(value)))
 
 
+def personalize(body, user):
+    first = getattr(user, "first_name", None) or "Merhaba"
+    username = getattr(user, "username", None) or ""
+    return body.replace("{first_name}", first).replace("{username}", ("@" + username) if username else first)
+
+
+async def resolve_test_recipient(recipient):
+    value = recipient.strip()
+    if value.lower() in ("me", "saved", "saved messages"):
+        user = await client.get_me()
+        return user, "Kayıtlı Mesajlar"
+    if re.fullmatch(r"@?[A-Za-z][A-Za-z0-9_]{4,31}", value):
+        user = await client.get_entity(value.lstrip("@"))
+    elif re.fullmatch(r"\\+[1-9][0-9]{7,14}", value):
+        # get_entity only resolves phone numbers already accessible to this account.
+        user = await client.get_entity(value)
+    else:
+        raise HTTPException(400, "Geçerli @kullanıcıadı veya +ülkekodu ile telefon numarası girin")
+    if not isinstance(user, types.User) or getattr(user, "bot", False):
+        raise HTTPException(400, "Alıcı bir Telegram kullanıcı hesabı olmalı")
+    return user, (user.first_name or user.username or str(user.id))
+
+
 def log(db, user_id, outcome, details):
     db.execute("INSERT INTO history(user_id,outcome,details,created_at) VALUES(?,?,?,?)",
                (user_id, outcome, details[:250], datetime.now(timezone.utc).isoformat()))
@@ -72,9 +96,9 @@ async def scheduled_delivery():
         uid = target["id"]
         try:
             if draft["media"]:
-                await client.send_file(uid, str(UPLOADS / draft["media"]), caption=draft["body"])
+                await client.send_file(uid, str(UPLOADS / draft["media"]), caption=personalize(draft["body"], await client.get_entity(uid)))
             else:
-                await client.send_message(uid, draft["body"])
+                await client.send_message(uid, personalize(draft["body"], await client.get_entity(uid)))
             with dbconn() as db:
                 log(db, uid, "sent", f"draft:{draft_id}")
         except FloodWaitError as e:
@@ -227,16 +251,27 @@ def index(view: str = "dashboard", q: str = "", status: str = "all", notice: str
         <p class="muted">Önizleme yaklaşık görünümdür; Telegram istemcisinde farklılık gösterebilir.</p>
         <div class="hint">Şablon kaydetmek mesaj göndermez. Görsel ve metin test merkezinde birlikte gönderilebilir.</div></section></div>
         <section class="panel"><h2>Kaydedilmiş Şablonlar</h2><div class="scroll"><table><tr><th>ID</th><th>İçerik</th><th>Tür</th><th>İşlem</th></tr>{drafts_html}</table></div></section>"""
-    test = f"""<div class="split"><section class="panel"><h2>Güvenli Test Gönderimi</h2>
-        <div class="hint">Testler yalnızca bağlı Telegram hesabının <b>Kayıtlı Mesajlar</b> sohbetine gönderilir. Başka kullanıcılara test gönderilmez.</div>
-        <form method="post" action="/test" enctype="multipart/form-data">
+    test = f"""<div class="split"><section class="panel"><h2>Tek Alıcıya Test Mesajı</h2>
+        <div class="hint">Alıcı olarak <b>@kullaniciadi</b> veya uluslararası biçimde <b>+382...</b> telefon numarası girin.
+        Telefon numarası yalnızca Telegram hesabınızın erişebildiği kişilerde çözümlenebilir.
+        Test yalnızca girdiğiniz tek kişiye gönderilir. İlk mesaj için alıcının iznini alın.</div>
+        <form method="post" action="/test" enctype="multipart/form-data"
+          onsubmit="return confirm('Mesajı yalnızca belirtilen Telegram alıcısına göndermek istiyor musunuz?')">
+        <label>Alıcı kullanıcı adı veya telefon</label>
+        <input name="recipient" required placeholder="@kullaniciadi veya +382..." autocomplete="off">
         <label>Kaydedilmiş şablon (isteğe bağlı)</label>
         <select name="draft_id"><option value="0">Özel test mesajı</option>{options}</select>
-        <label>Özel test metni</label><textarea name="body" maxlength="4096" placeholder="Şablon seçilmediyse test metni yazın..."></textarea>
+        <label>Özel test metni</label>
+        <textarea name="body" maxlength="4096" placeholder="Merhaba {{first_name}}, başvurunuz hakkında bilgi paylaşmak istiyoruz."></textarea>
+        <p class="muted">Değişkenler: <b>{{first_name}}</b> (ad), <b>{{username}}</b> (@kullanıcıadı). Şablon seçilirse özel metin yerine şablon kullanılır.</p>
         <label>Özel test görseli (isteğe bağlı)</label><input type="file" name="media" accept="image/jpeg,image/png,image/webp">
-        <div class="actions"><button>↗ Kayıtlı Mesajlar'a gönder</button></div></form></section>
-        <section class="panel"><h2>Test Kontrol Listesi</h2><p class="muted">1. Mesajı veya şablonu seç.</p><p class="muted">2. Görseli ekle veya kayıtlı görseli kullan.</p><p class="muted">3. Kayıtlı Mesajlar sohbetinde sonucu doğrula.</p>
-        <div class="notice">Telegram bağlantısı: <b>{'Bağlı' if client and client.is_connected() else 'Bağlı değil'}</b><br>Grup: {GROUP_ID}</div></section></div>"""
+        <div class="actions"><button>↗ Belirtilen alıcıya tek test gönder</button></div></form></section>
+        <section class="panel"><h2>Örnek Kişiselleştirilmiş Mesaj</h2>
+        <div class="preview"><div class="bubble">Merhaba {{first_name}},<br><br>
+        Grubumuza yaptığınız başvuruyla ilgili sizinle iletişime geçiyoruz.
+        Bilgilendirme mesajlarını almak ister misiniz?<br><br>Teşekkürler.</div></div>
+        <p class="muted">Telegram alıcının adını çözümler; değişkenler gönderimden hemen önce doldurulur.</p>
+        <div class="notice">Telegram bağlantısı: <b>{'Bağlı' if client and client.is_connected() else 'Bağlı değil'}</b></div></section></div>"""
     campaigns = f"""<div class="split"><section class="panel"><h2>İzinli Mesaj Kampanyası</h2>
         <span class="pill {'good' if active else 'warn'}">{'ÇALIŞIYOR' if active else 'DURDURULDU'}</span>
         <form method="post" action="/campaign"><label>Mesaj şablonu</label><select name="draft_id" required>{options}</select>
@@ -346,9 +381,16 @@ def draft(body: str = Form(""), media: Optional[UploadFile] = File(None)):
 
 
 @app.post("/test")
-async def test(body: str = Form(""), draft_id: int = Form(0), media: Optional[UploadFile] = File(None)):
+async def test(recipient: str = Form(...), body: str = Form(""), draft_id: int = Form(0),
+               media: Optional[UploadFile] = File(None)):
     if not client:
         raise HTTPException(503, "Telegram oturumu aktif değil")
+    try:
+        user, display_name = await resolve_test_recipient(recipient)
+    except HTTPException:
+        raise
+    except Exception:
+        raise HTTPException(404, "Alıcı bulunamadı veya hesabınızın erişimi yok")
     filename = None
     if draft_id:
         with dbconn() as db:
@@ -360,15 +402,18 @@ async def test(body: str = Form(""), draft_id: int = Form(0), media: Optional[Up
         filename = save_upload(media)
     if not body.strip() and not filename:
         raise HTTPException(400, "Mesaj metni veya görsel gerekli")
+    message = personalize(body, user)
     try:
         if filename:
-            await client.send_file("me", str(UPLOADS / filename), caption=body)
+            await client.send_file(user, str(UPLOADS / filename), caption=message)
         else:
-            await client.send_message("me", body)
+            await client.send_message(user, message)
+    except FloodWaitError as e:
+        raise HTTPException(429, f"Telegram bekleme istedi: {e.seconds} saniye")
     except Exception as e:
         raise HTTPException(502, f"Test başarısız: {type(e).__name__}")
     with dbconn() as db:
-        log(db, 0, "test", "Saved Messages")
+        log(db, user.id, "test", "Single manual test")
     return RedirectResponse("/?view=test&notice=Test+mesajı+gönderildi", 303)
 
 
