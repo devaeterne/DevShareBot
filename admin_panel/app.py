@@ -194,8 +194,25 @@ async def lifespan(app):
         cols = {row[1] for row in db.execute("PRAGMA table_info(drafts)")}
         if "media" not in cols:
             db.execute("ALTER TABLE drafts ADD COLUMN media TEXT")
-        # Safety: campaigns remain paused after every restart.
-        save_setting(db, "enabled", "0")
+        # Preserve a manually started campaign across service restarts only while valid.
+        if setting(db, "enabled", "0") == "1":
+            started = setting(db, "campaign_started_at")
+            draft_id = setting(db, "active_draft")
+            try:
+                started_at = datetime.fromisoformat(started)
+                if started_at.tzinfo is None:
+                    raise ValueError("Campaign start timestamp lacks timezone")
+                valid_window = datetime.now(timezone.utc) < started_at + timedelta(hours=12)
+            except (ValueError, TypeError):
+                valid_window = False
+            valid_draft = bool(draft_id and db.execute(
+                "SELECT 1 FROM drafts WHERE id=?", (draft_id,)
+            ).fetchone())
+            if not valid_window or not valid_draft:
+                save_setting(db, "enabled", "0")
+                logger.warning("Campaign paused on restart: expired/invalid start or missing draft")
+            else:
+                logger.info("Campaign state retained across restart; delivery awaits scheduler checks")
     api_id, api_hash = os.getenv("TG_API_ID"), os.getenv("TG_API_HASH")
     if api_id and api_hash:
         client = TelegramClient(SESSION, int(api_id), api_hash)
