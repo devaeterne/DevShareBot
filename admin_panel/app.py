@@ -30,7 +30,7 @@ UPLOADS = ROOT / "uploads"
 UPLOADS.mkdir(mode=0o700, exist_ok=True)
 scheduler = AsyncIOScheduler(timezone="UTC")
 delivery_lock = asyncio.Lock()
-logger = logging.getLogger('devsharebot.campaign')
+logger = logging.getLogger('uvicorn.error')
 last_delivery_check = None
 
 
@@ -219,8 +219,8 @@ async def lifespan(app):
                     else:
                         db.execute("UPDATE consent SET active=0 WHERE user_id=?", (event.sender_id,))
     scheduler.add_job(scheduled_delivery, "interval", minutes=15, id="campaign", max_instances=1, coalesce=True)
-    logger.info("Campaign scheduler configured: 15-minute interval")
     scheduler.start()
+    logger.info("Campaign scheduler configured: 15-minute interval; next_run=%s", scheduler.get_job("campaign").next_run_time.isoformat())
     yield
     scheduler.shutdown(wait=False)
     if client:
