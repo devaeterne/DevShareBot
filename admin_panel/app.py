@@ -83,11 +83,22 @@ async def scheduled_delivery():
         if setting(db, "enabled", "0") != "1":
             return
         now = datetime.now(timezone.utc)
-        hour = (now - timedelta(hours=1)).isoformat()
-        day = (now - timedelta(days=1)).isoformat()
-        sent_hour = db.execute("SELECT COUNT(*) FROM delivery_ledger WHERE status IN ('sending','sent','unknown') AND created_at>=?", (hour,)).fetchone()[0]
-        sent_day = db.execute("SELECT COUNT(*) FROM delivery_ledger WHERE status IN ('sending','sent','unknown') AND created_at>=?", (day,)).fetchone()[0]
-        limit = min(10, max(0, 40 - sent_hour), max(0, 50 - sent_day))
+        started = setting(db, "campaign_started_at")
+        try:
+            started_at = datetime.fromisoformat(started)
+            if started_at.tzinfo is None:
+                raise ValueError("Timezone missing")
+        except (ValueError, TypeError):
+            save_setting(db, "enabled", "0")
+            return
+        if now >= started_at + timedelta(hours=12):
+            save_setting(db, "enabled", "0")
+            return
+        quarter = (now - timedelta(minutes=15)).isoformat()
+        sent_quarter = db.execute(
+            "SELECT COUNT(*) FROM delivery_ledger WHERE status IN ('sending','sent','unknown') AND created_at>=?",
+            (quarter,)).fetchone()[0]
+        limit = max(0, 10 - sent_quarter)
         if not limit:
             return
         draft_id = setting(db, "active_draft")
@@ -243,7 +254,7 @@ def index(view: str = "dashboard", q: str = "", status: str = "all", notice: str
         drafts = db.execute("SELECT * FROM drafts ORDER BY id DESC LIMIT 50").fetchall()
         history = db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 100").fetchall()
         active = setting(db, "enabled", "0") == "1"
-        batch = setting(db, "batch", "15")
+        batch = setting(db, "batch", "10")
         active_draft = setting(db, "active_draft", "")
     def statcard(label, value, symbol):
         return f'<div class="stat"><span class="muted">{symbol} &nbsp; {label}</span><strong>{value}</strong></div>'
@@ -307,7 +318,7 @@ def index(view: str = "dashboard", q: str = "", status: str = "all", notice: str
         <button name="action" value="start">Kampanyayı başlat</button>
         <button name="action" value="stop" class="danger">Durdur</button></div></form>
         </section><section class="panel"><h2>Güvenlik ve İzinler</h2>
-        <div class="hint">Yalnızca özel sohbetten <b>ONAY</b> yazmış başvuru sahiplerine gönderim yapılır. Her kullanıcıya toplu kampanyalardan en fazla bir mesaj gönderilir. 15 dakikada 10, son 1 saatte 40, son 24 saatte 50 üst sınır uygulanır.
+        <div class="hint">Yalnızca özel sohbetten <b>ONAY</b> yazmış başvuru sahiplerine gönderim yapılır. Her kullanıcıya toplu kampanyalardan en fazla bir mesaj gönderilir. 15 dakikalık kayan pencerede en fazla 10 mesaj gönderilir. Kampanya başladıktan 12 saat sonra otomatik durur; günlük 50 mesaj sınırı yoktur.
         <b>İPTAL</b> yazanlar çıkarılır. Telegram hız ve spam kontrolleri değişkendir; belirlenen hız güvenli gönderim garantisi değildir.</div>
         <p class="muted">İzinli kullanıcı: {consented} · Her başlatmada gönderim açıkça onaylanmalı.</p>
         <p class="muted">FloodWait durumunda kampanya durur. Başarısız gönderimler otomatik tekrarlanmaz.</p></section></div>"""
@@ -458,6 +469,7 @@ def campaign(action: str = Form(...), draft_id: int = Form(0), batch: int = Form
         if action == "start":
             if not client:
                 raise HTTPException(503, "Telegram bağlı değil")
+            save_setting(db, "campaign_started_at", datetime.now(timezone.utc).isoformat())
             save_setting(db, "enabled", "1")
         elif action == "stop":
             save_setting(db, "enabled", "0")
