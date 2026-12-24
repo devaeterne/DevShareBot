@@ -2,6 +2,7 @@ import csv
 import asyncio
 import html
 import io
+import logging
 import secrets
 import shutil
 import os
@@ -29,6 +30,8 @@ UPLOADS = ROOT / "uploads"
 UPLOADS.mkdir(mode=0o700, exist_ok=True)
 scheduler = AsyncIOScheduler(timezone="UTC")
 delivery_lock = asyncio.Lock()
+logger = logging.getLogger('devsharebot.campaign')
+last_delivery_check = None
 
 
 def dbconn():
@@ -79,17 +82,28 @@ def log(db, user_id, outcome, details):
 
 
 async def scheduled_delivery():
+    global last_delivery_check
     if delivery_lock.locked():
+        logger.warning('Campaign tick skipped: previous tick still running')
         return
     async with delivery_lock:
-        await _deliver_once()
+        last_delivery_check = datetime.now(timezone.utc)
+        logger.info('Campaign tick started at %s', last_delivery_check.isoformat())
+        try:
+            await _deliver_once()
+        except Exception:
+            logger.exception('Campaign tick failed unexpectedly')
+        finally:
+            logger.info('Campaign tick finished')
 
 
 async def _deliver_once():
     if not client or not client.is_connected():
+        logger.warning('Campaign skipped: Telegram disconnected')
         return
     with dbconn() as db:
         if setting(db, "enabled", "0") != "1":
+            logger.info("Campaign skipped: disabled")
             return
         now = datetime.now(timezone.utc)
         started = setting(db, "campaign_started_at")
@@ -99,9 +113,11 @@ async def _deliver_once():
                 raise ValueError("Timezone missing")
         except (ValueError, TypeError):
             save_setting(db, "enabled", "0")
+            logger.error("Campaign disabled: invalid start timestamp")
             return
         if now >= started_at + timedelta(hours=12):
             save_setting(db, "enabled", "0")
+            logger.info("Campaign finished: 12-hour window elapsed")
             return
         quarter = (now - timedelta(minutes=15)).isoformat()
         sent_quarter = db.execute(
@@ -109,11 +125,13 @@ async def _deliver_once():
             (quarter,)).fetchone()[0]
         limit = max(0, 10 - sent_quarter)
         if not limit:
+            logger.info("Campaign skipped: rolling 15-minute cap reached (%d/10)", sent_quarter)
             return
         draft_id = setting(db, "active_draft")
         draft = db.execute("SELECT body,media FROM drafts WHERE id=?", (draft_id,)).fetchone()
         if not draft:
             save_setting(db, "enabled", "0")
+            logger.error("Campaign disabled: active draft missing")
             return
         targets = db.execute(
             "SELECT a.id FROM applicants a JOIN consent c ON c.user_id=a.id "
@@ -121,6 +139,7 @@ async def _deliver_once():
             "(SELECT 1 FROM delivery_ledger l WHERE l.user_id=a.id) "
             "AND NOT EXISTS (SELECT 1 FROM history h WHERE h.user_id=a.id AND h.outcome='sent') "
             "ORDER BY a.applied_at LIMIT ?", (limit,)).fetchall()
+        logger.info("Campaign eligible batch=%d rolling_count=%d capacity=%d", len(targets), sent_quarter, limit)
     for target in targets:
         uid = target["id"]
         with dbconn() as db:
@@ -144,16 +163,19 @@ async def _deliver_once():
             with dbconn() as db:
                 db.execute("UPDATE delivery_ledger SET status='sent' WHERE user_id=?", (uid,))
                 log(db, uid, "sent", f"draft:{draft_id}")
+            logger.info("Campaign delivery sent")
         except FloodWaitError as e:
             with dbconn() as db:
                 db.execute("UPDATE delivery_ledger SET status='unknown' WHERE user_id=?", (uid,))
                 log(db, uid, "flood_wait", f"Telegram requested {e.seconds}s; paused")
                 save_setting(db, "enabled", "0")
+            logger.error("Campaign paused: Telegram FloodWait %ds", e.seconds)
             break
         except Exception as e:
             with dbconn() as db:
                 db.execute("UPDATE delivery_ledger SET status='unknown' WHERE user_id=?", (uid,))
                 log(db, uid, "failed", type(e).__name__)
+            logger.warning("Campaign delivery unknown: %s", type(e).__name__)
             # Unknown delivery state is never retried automatically.
 
 
@@ -197,6 +219,7 @@ async def lifespan(app):
                     else:
                         db.execute("UPDATE consent SET active=0 WHERE user_id=?", (event.sender_id,))
     scheduler.add_job(scheduled_delivery, "interval", minutes=15, id="campaign", max_instances=1, coalesce=True)
+    logger.info("Campaign scheduler configured: 15-minute interval")
     scheduler.start()
     yield
     scheduler.shutdown(wait=False)
