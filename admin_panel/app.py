@@ -1,6 +1,8 @@
 import csv
 import html
 import io
+import secrets
+import shutil
 import os
 import sqlite3
 from contextlib import asynccontextmanager
@@ -10,9 +12,10 @@ from pathlib import Path
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from dotenv import load_dotenv
 from fastapi import FastAPI, Form, HTTPException, UploadFile, File
-from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse, FileResponse
 from telethon import TelegramClient, events, functions, types, utils
 from telethon.errors import FloodWaitError
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parent
 load_dotenv(ROOT / ".env")
@@ -20,6 +23,8 @@ DB = ROOT / "applicants.sqlite3"
 SESSION = os.getenv("TG_SESSION_PATH", str(ROOT / "user_session"))
 GROUP_ID = int(os.getenv("TG_GROUP_ID", "0"))
 client = None
+UPLOADS = ROOT / "uploads"
+UPLOADS.mkdir(mode=0o700, exist_ok=True)
 scheduler = AsyncIOScheduler(timezone="UTC")
 
 
@@ -55,7 +60,7 @@ async def scheduled_delivery():
             return
         limit = max(1, min(20, int(setting(db, "batch", "15"))))
         draft_id = setting(db, "active_draft")
-        draft = db.execute("SELECT body FROM drafts WHERE id=?", (draft_id,)).fetchone()
+        draft = db.execute("SELECT body,media FROM drafts WHERE id=?", (draft_id,)).fetchone()
         if not draft:
             return
         targets = db.execute(
@@ -66,7 +71,10 @@ async def scheduled_delivery():
     for target in targets:
         uid = target["id"]
         try:
-            await client.send_message(uid, draft["body"])
+            if draft["media"]:
+                await client.send_file(uid, str(UPLOADS / draft["media"]), caption=draft["body"])
+            else:
+                await client.send_message(uid, draft["body"])
             with dbconn() as db:
                 log(db, uid, "sent", f"draft:{draft_id}")
         except FloodWaitError as e:
@@ -91,6 +99,9 @@ async def lifespan(app):
         CREATE TABLE IF NOT EXISTS consent (user_id INTEGER PRIMARY KEY, active INTEGER NOT NULL, received_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS history (id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, outcome TEXT, details TEXT, created_at TEXT);
         """)
+        cols = {row[1] for row in db.execute("PRAGMA table_info(drafts)")}
+        if "media" not in cols:
+            db.execute("ALTER TABLE drafts ADD COLUMN media TEXT")
         # Safety: campaigns remain paused after every restart.
         save_setting(db, "enabled", "0")
     api_id, api_hash = os.getenv("TG_API_ID"), os.getenv("TG_API_HASH")
@@ -103,7 +114,9 @@ async def lifespan(app):
         else:
             @client.on(events.NewMessage(incoming=True))
             async def consent_listener(event):
-                if not event.is_private:\n                    return\n                text = (event.raw_text or "").strip().upper()
+                if not event.is_private:
+                    return
+                text = (event.raw_text or "").strip().upper()
                 if text not in ("ONAY", "İPTAL", "IPTAL"):
                     return
                 with dbconn() as db:
@@ -125,82 +138,146 @@ app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None)
 
 
 STYLE = """
-:root{font-family:Inter,ui-sans-serif,system-ui;color:#e6edf7;background:#0b1120}
-*{box-sizing:border-box}body{margin:0}a{color:#9dc1ff;text-decoration:none}
-.layout{display:grid;grid-template-columns:230px 1fr;min-height:100vh}
-aside{background:#101a2e;border-right:1px solid #253450;padding:28px 20px}
-.brand{font-size:20px;font-weight:800;margin-bottom:38px}.brand span{color:#60a5fa}
-nav a{display:block;padding:13px 14px;margin:6px 0;border-radius:9px;color:#b6c6dc}
-nav a:hover{background:#1d2c46}main{padding:36px;max-width:1500px;width:100%;margin:auto}
-h1{font-size:28px;margin:0 0 8px}h2{font-size:17px;margin:0 0 18px}
-.muted{color:#91a5c2;font-size:13px}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;margin:28px 0}
-.stat,.panel{background:#142039;border:1px solid #293b58;border-radius:14px;padding:22px}
-.stat strong{display:block;font-size:30px;margin-top:10px}.grid{display:grid;grid-template-columns:1.5fr 1fr;gap:18px}
-.panel{margin-bottom:18px}input,textarea,select{background:#0d1729;border:1px solid #3a4c68;border-radius:8px;color:#edf3ff;padding:11px;width:100%;font:inherit}
-textarea{min-height:125px;resize:vertical}button,.btn{background:#3b82f6;border:0;border-radius:8px;padding:11px 15px;color:white;cursor:pointer;font:inherit;display:inline-block}
-button.secondary,.btn.secondary{background:#263a58}button.danger{background:#a93f53}
-.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}
-table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;color:#9ab0cd;font-weight:500}td,th{padding:12px 8px;border-bottom:1px solid #283b58}
-.scroll{overflow:auto;max-height:550px}.pill{border-radius:99px;background:#213957;padding:5px 9px;font-size:12px}
-small{color:#9cb0cc}.hint{background:#1c304b;border-left:3px solid #60a5fa;padding:12px;border-radius:5px;font-size:13px;line-height:1.6}
-@media(max-width:900px){.layout{display:block}aside{padding:14px}nav{display:flex;overflow:auto}.stats{grid-template-columns:repeat(2,1fr)}.grid{grid-template-columns:1fr}main{padding:18px}}
+:root{font-family:Inter,ui-sans-serif,system-ui,-apple-system;color:#e9eef8;background:#090f1c}
+*{box-sizing:border-box}body{margin:0}a{text-decoration:none;color:inherit}button,input,select,textarea{font:inherit}
+.layout{display:grid;grid-template-columns:252px minmax(0,1fr);min-height:100vh}
+aside{background:#101b2e;border-right:1px solid #23344e;padding:28px 16px;position:sticky;top:0;height:100vh}
+.brand{font-size:21px;font-weight:800;padding:6px 12px;margin-bottom:35px;letter-spacing:-.6px}.brand span{color:#62a4ff}
+.nav a{display:flex;align-items:center;gap:12px;padding:13px 14px;margin:5px 0;border-radius:11px;color:#9fb2cd;font-weight:550;font-size:14px}
+.nav a:hover,.nav a.active{background:#223755;color:#fff}.nav a.active{box-shadow:inset 3px 0 #5795ff}
+.sidebottom{position:absolute;bottom:25px;left:26px;font-size:12px;color:#849bb8;line-height:1.9}
+main{width:100%;max-width:1550px;padding:38px 44px;margin:auto}
+.top{display:flex;justify-content:space-between;align-items:center;gap:20px;margin-bottom:30px}
+h1{font-size:29px;letter-spacing:-.7px;margin:0 0 8px}h2{font-size:17px;margin:0 0 16px}
+.muted{color:#8fa6c6;font-size:13px}.eyebrow{font-size:12px;color:#77abff;font-weight:700;letter-spacing:1.5px;text-transform:uppercase;margin-bottom:8px}
+.stats{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:17px;margin-bottom:24px}
+.stat,.panel{background:#14223a;border:1px solid #293c58;border-radius:15px;padding:23px;box-shadow:0 8px 26px #0309161f}
+.stat{min-height:135px}.stat strong{display:block;font-size:32px;margin-top:17px;letter-spacing:-1px}.stat .muted{font-weight:550}
+.grid{display:grid;grid-template-columns:minmax(0,1.4fr) minmax(300px,1fr);gap:20px}.panel{margin-bottom:20px}
+input,textarea,select{background:#0d192c;border:1px solid #3a506e;border-radius:9px;color:#edf3ff;padding:12px;width:100%;outline:none}
+input:focus,textarea:focus,select:focus{border-color:#67a4ff}textarea{min-height:160px;resize:vertical;line-height:1.6}
+button,.btn{background:#397de7;border:1px solid #4d90f3;border-radius:9px;padding:11px 17px;color:#fff;cursor:pointer;font-weight:650;display:inline-flex;align-items:center;justify-content:center;gap:7px}
+button:hover,.btn:hover{filter:brightness(1.12)}.secondary{background:#243957!important;border-color:#395274!important}.danger{background:#913a52!important;border-color:#b45368!important}
+.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:15px 0}.actions form{display:flex}
+table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;color:#8da5c4;font-weight:600;background:#192b44;position:sticky;top:0}
+td,th{padding:14px 12px;border-bottom:1px solid #2a3c56}tr:hover td{background:#1b2e48}
+.scroll{overflow:auto;max-height:580px}.pill{display:inline-block;border-radius:50px;background:#203b5b;color:#b9d7ff;padding:6px 10px;font-size:12px}
+.pill.good{background:#173d39;color:#81e5c7}.pill.warn{background:#4a3424;color:#ffcb87}
+.hint{background:#1b304c;border:1px solid #304c6d;padding:15px;border-radius:10px;color:#b5cbe7;font-size:13px;line-height:1.7}
+label{display:block;color:#b9c9df;font-size:13px;font-weight:650;margin:16px 0 8px}
+.preview{background:#0b192b;border-radius:14px;border:1px solid #344968;padding:20px;margin-top:16px}
+.bubble{background:#245b79;max-width:440px;padding:14px 16px;border-radius:15px 15px 15px 4px;white-space:pre-wrap;word-break:break-word;line-height:1.5}
+.preview img{max-width:100%;max-height:280px;border-radius:12px;display:block;margin-bottom:12px}
+.fileinfo{font-size:12px;color:#96afcd;margin:10px 0}.split{display:grid;grid-template-columns:1.2fr 1fr;gap:22px}
+.notice{padding:15px 18px;border:1px solid #355078;border-radius:11px;background:#142c47;color:#c5d7f2;font-size:13px}
+.empty{padding:32px;text-align:center;color:#8fa6c6}
+@media(max-width:1050px){.stats{grid-template-columns:repeat(2,1fr)}.grid,.split{grid-template-columns:1fr}main{padding:26px}}
+@media(max-width:700px){.layout{display:block}aside{height:auto;position:static;padding:12px}.brand{margin:0}.nav{display:flex;overflow:auto}.nav a{white-space:nowrap}.sidebottom{display:none}main{padding:18px}.top{display:block}.stats{gap:9px}.stat{padding:14px}}
 """
 
 
 @app.get("/", response_class=HTMLResponse)
-def index(q: str = ""):
+def index(view: str = "dashboard", q: str = "", status: str = "all", notice: str = ""):
+    pages = {"dashboard": "Genel Bakış", "applicants": "Başvuru Yönetimi", "composer": "Mesaj Oluştur", "test": "Test Merkezi", "campaigns": "Kampanya Yönetimi", "history": "Gönderim Geçmişi"}
+    if view not in pages:
+        raise HTTPException(404, "Sayfa bulunamadı")
     with dbconn() as db:
         total = db.execute("SELECT COUNT(*) FROM applicants").fetchone()[0]
         consented = db.execute("SELECT COUNT(*) FROM applicants a JOIN consent c ON a.id=c.user_id WHERE c.active=1").fetchone()[0]
         sent = db.execute("SELECT COUNT(*) FROM history WHERE outcome='sent'").fetchone()[0]
         failed = db.execute("SELECT COUNT(*) FROM history WHERE outcome IN ('failed','flood_wait')").fetchone()[0]
         rows = db.execute("SELECT a.*,COALESCE(c.active,0) consent FROM applicants a LEFT JOIN consent c ON a.id=c.user_id "
-                          "WHERE a.name LIKE ? OR a.username LIKE ? OR CAST(a.id AS TEXT) LIKE ? "
-                          "ORDER BY a.applied_at DESC LIMIT 500", (f"%{q}%",)*3).fetchall()
-        drafts = db.execute("SELECT * FROM drafts ORDER BY id DESC LIMIT 25").fetchall()
-        history = db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 25").fetchall()
+                          "WHERE (a.name LIKE ? OR a.username LIKE ? OR CAST(a.id AS TEXT) LIKE ?) "
+                          "AND (?='all' OR (?='consented' AND c.active=1) OR (?='pending' AND COALESCE(c.active,0)=0)) "
+                          "ORDER BY a.applied_at DESC LIMIT 500", (f"%{q}%",)*3+(status,status,status)).fetchall()
+        drafts = db.execute("SELECT * FROM drafts ORDER BY id DESC LIMIT 50").fetchall()
+        history = db.execute("SELECT * FROM history ORDER BY id DESC LIMIT 100").fetchall()
         active = setting(db, "enabled", "0") == "1"
         batch = setting(db, "batch", "15")
         active_draft = setting(db, "active_draft", "")
-    rows_html = "".join(f"<tr><td>{r['id']}</td><td>{esc(r['name'])}</td><td>@{esc(r['username'])}</td><td>{esc(r['applied_at'][:16])}</td><td><span class='pill'>{'ONAY' if r['consent'] else 'Bekliyor'}</span></td></tr>" for r in rows)
-    options = "".join(f"<option value='{d['id']}' {'selected' if str(d['id'])==active_draft else ''}>#{d['id']} · {esc(d['body'][:65])}</option>" for d in drafts)
-    drafts_html = "".join(f"<p><span class='pill'>#{d['id']}</span> {esc(d['body'][:150])}</p>" for d in drafts[:5])
-    history_html = "".join(f"<tr><td>{esc(h['created_at'][:16])}</td><td>{h['user_id']}</td><td>{esc(h['outcome'])}</td><td>{esc(h['details'])}</td></tr>" for h in history)
+    def statcard(label, value, symbol):
+        return f'<div class="stat"><span class="muted">{symbol} &nbsp; {label}</span><strong>{value}</strong></div>'
+    stats = '<div class="stats">' + statcard("Başvurular",total,"◈")+statcard("Mesaj izni",consented,"✓")+statcard("Gönderilen",sent,"↗")+statcard("Hata",failed,"!")+'</div>'
+    rows_html = "".join(f"<tr><td>{r['id']}</td><td><b>{esc(r['name'])}</b></td><td>@{esc(r['username'])}</td><td>{esc(r['applied_at'][:16])}</td><td><span class='pill {'good' if r['consent'] else 'warn'}'>{'İzinli' if r['consent'] else 'İzin yok'}</span></td></tr>" for r in rows)
+    options = "".join(f"<option value='{d['id']}' {'selected' if str(d['id'])==active_draft else ''}>#{d['id']} · {esc(d['body'][:65])}{' 📎' if d['media'] else ''}</option>" for d in drafts)
+    drafts_html = "".join(f"<tr><td>#{d['id']}</td><td>{esc(d['body'][:140])}</td><td>{'📎 Görsel' if d['media'] else 'Metin'}</td><td><a class='btn secondary' href='/?view=test&draft_id={d['id']}'>Test et</a></td></tr>" for d in drafts)
+    history_html = "".join(f"<tr><td>{esc(h['created_at'][:16])}</td><td>{h['user_id']}</td><td><span class='pill'>{esc(h['outcome'])}</span></td><td>{esc(h['details'])}</td></tr>" for h in history)
+    applicants = f"""<div class="panel"><h2>Başvuru Havuzu</h2><div class="actions">
+        <form method="post" action="/sync"><button>↻ Telegram'dan senkronize et</button></form>
+        <a class="btn secondary" href="/export.csv">↓ CSV dışa aktar</a></div>
+        <form action="/" class="actions"><input type="hidden" name="view" value="applicants">
+        <input style="flex:2;min-width:180px" name="q" value="{esc(q)}" placeholder="Ad, kullanıcı adı veya Telegram ID">
+        <select style="flex:1;min-width:150px" name="status">
+        <option value="all" {'selected' if status=='all' else ''}>Tüm başvurular</option>
+        <option value="consented" {'selected' if status=='consented' else ''}>Mesaj izni olanlar</option>
+        <option value="pending" {'selected' if status=='pending' else ''}>Mesaj izni olmayanlar</option></select>
+        <button class="secondary">Filtrele</button></form>
+        <div class="scroll"><table><tr><th>Telegram ID</th><th>Ad</th><th>Kullanıcı</th><th>Tarih (UTC)</th><th>İzin</th></tr>{rows_html}</table></div>
+        <p class="muted">En fazla 500 kayıt gösteriliyor. Telegram başvurusu, özel mesaj izni anlamına gelmez.</p></div>"""
+    composer = f"""<div class="split"><section class="panel"><h2>Yeni Mesaj Şablonu</h2>
+        <form method="post" action="/draft" enctype="multipart/form-data">
+        <label>Mesaj metni / görsel açıklaması</label>
+        <textarea id="composeBody" name="body" maxlength="4096" placeholder="Merhaba, mesajınızı buraya yazın..." oninput="document.getElementById('liveText').textContent=this.value||'Mesaj önizlemesi burada görünecek.'"></textarea>
+        <label>Görsel ekle (isteğe bağlı)</label><input type="file" name="media" accept="image/jpeg,image/png,image/webp" onchange="previewImage(this)">
+        <p class="fileinfo">JPG, PNG veya WEBP · en fazla 10 MB · yalnızca yerel depolama</p>
+        <div class="actions"><button>✚ Taslağı kaydet</button></div></form></section>
+        <section class="panel"><h2>Telegram Önizlemesi</h2><div class="preview">
+        <div class="bubble"><img id="liveImage" style="display:none" alt="Yüklenen görselin önizlemesi">
+        <span id="liveText">Mesaj önizlemesi burada görünecek.</span></div></div>
+        <p class="muted">Önizleme yaklaşık görünümdür; Telegram istemcisinde farklılık gösterebilir.</p>
+        <div class="hint">Şablon kaydetmek mesaj göndermez. Görsel ve metin test merkezinde birlikte gönderilebilir.</div></section></div>
+        <section class="panel"><h2>Kaydedilmiş Şablonlar</h2><div class="scroll"><table><tr><th>ID</th><th>İçerik</th><th>Tür</th><th>İşlem</th></tr>{drafts_html}</table></div></section>"""
+    test = f"""<div class="split"><section class="panel"><h2>Güvenli Test Gönderimi</h2>
+        <div class="hint">Testler yalnızca bağlı Telegram hesabının <b>Kayıtlı Mesajlar</b> sohbetine gönderilir. Başka kullanıcılara test gönderilmez.</div>
+        <form method="post" action="/test" enctype="multipart/form-data">
+        <label>Kaydedilmiş şablon (isteğe bağlı)</label>
+        <select name="draft_id"><option value="0">Özel test mesajı</option>{options}</select>
+        <label>Özel test metni</label><textarea name="body" maxlength="4096" placeholder="Şablon seçilmediyse test metni yazın..."></textarea>
+        <label>Özel test görseli (isteğe bağlı)</label><input type="file" name="media" accept="image/jpeg,image/png,image/webp">
+        <div class="actions"><button>↗ Kayıtlı Mesajlar'a gönder</button></div></form></section>
+        <section class="panel"><h2>Test Kontrol Listesi</h2><p class="muted">1. Mesajı veya şablonu seç.</p><p class="muted">2. Görseli ekle veya kayıtlı görseli kullan.</p><p class="muted">3. Kayıtlı Mesajlar sohbetinde sonucu doğrula.</p>
+        <div class="notice">Telegram bağlantısı: <b>{'Bağlı' if client and client.is_connected() else 'Bağlı değil'}</b><br>Grup: {GROUP_ID}</div></section></div>"""
+    campaigns = f"""<div class="split"><section class="panel"><h2>İzinli Mesaj Kampanyası</h2>
+        <span class="pill {'good' if active else 'warn'}">{'ÇALIŞIYOR' if active else 'DURDURULDU'}</span>
+        <form method="post" action="/campaign"><label>Mesaj şablonu</label><select name="draft_id" required>{options}</select>
+        <label>15 dakikalık parti büyüklüğü</label>
+        <select name="batch"><option value="15" {'selected' if batch=='15' else ''}>15 kişi</option><option value="20" {'selected' if batch=='20' else ''}>20 kişi</option></select>
+        <div class="actions"><button name="action" value="save" class="secondary">Ayarları kaydet</button>
+        <button name="action" value="start">Kampanyayı başlat</button>
+        <button name="action" value="stop" class="danger">Durdur</button></div></form>
+        </section><section class="panel"><h2>Güvenlik ve İzinler</h2>
+        <div class="hint">Yalnızca özel sohbetten <b>ONAY</b> yazmış başvuru sahiplerine gönderim yapılır.
+        <b>İPTAL</b> yazanlar çıkarılır. Telegram hız ve spam kontrolleri değişkendir; belirlenen hız güvenli gönderim garantisi değildir.</div>
+        <p class="muted">İzinli kullanıcı: {consented} · Her başlatmada gönderim açıkça onaylanmalı.</p>
+        <p class="muted">FloodWait durumunda kampanya durur. Başarısız gönderimler otomatik tekrarlanmaz.</p></section></div>"""
+    history_page = f"""<section class="panel"><h2>İşlem Günlüğü</h2><div class="scroll"><table><tr><th>Tarih (UTC)</th><th>Kullanıcı</th><th>Sonuç</th><th>Açıklama</th></tr>{history_html}</table></div></section>"""
+    dashboard = stats + f"""<div class="grid"><section class="panel"><h2>Operasyon Merkezi</h2>
+        <p class="muted">Telegram grubundaki bekleyen başvuruları senkronize edin, izinli alıcılar için mesaj taslağı oluşturun ve göndermeden önce test edin.</p>
+        <div class="actions"><a class="btn" href="/?view=composer">✎ Mesaj oluştur</a>
+        <a class="btn secondary" href="/?view=applicants">Başvuruları görüntüle</a></div>
+        <div class="notice">Kampanya durumu: <b>{'Aktif' if active else 'Kapalı'}</b> · Grup ID: {GROUP_ID}</div></section>
+        <section class="panel"><h2>Hızlı İşlemler</h2><div class="actions">
+        <form method="post" action="/sync"><button>↻ Başvuruları yenile</button></form>
+        <a class="btn secondary" href="/?view=test">Test merkezini aç</a></div>
+        <p class="muted">Sonuçlar gerçek SQLite kayıtlarından okunur; demo veri gösterilmez.</p></section></div>
+        <section class="panel"><h2>Son Gönderim İşlemleri</h2><div class="scroll"><table><tr><th>Tarih</th><th>Kullanıcı</th><th>Durum</th><th>Detay</th></tr>{history_html[:25000]}</table></div></section>"""
+    body = {"dashboard":dashboard,"applicants":applicants,"composer":composer,"test":test,"campaigns":campaigns,"history":history_page}[view]
+    menu = [("dashboard","◫","Genel Bakış"),("applicants","♧","Başvurular"),("composer","✎","Mesaj Oluştur"),("test","↗","Test Merkezi"),("campaigns","◷","Kampanyalar"),("history","▤","Gönderim Geçmişi")]
+    nav = "".join(f'<a class="{"active" if view==key else ""}" href="/?view={key}"><span>{symbol}</span>{label}</a>' for key,symbol,label in menu)
+    alert = f'<div class="notice" style="margin-bottom:20px">{esc(notice)}</div>' if notice else ""
     return HTMLResponse(f"""<!doctype html><html lang="tr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Telegram Message Center</title><style>{STYLE}</style></head><body><div class="layout">
-    <aside><div class="brand">✦ Telegram <span>Center</span></div><nav>
-    <a href="#overview">◫ Genel Bakış</a><a href="#applicants">♧ Başvurular</a>
-    <a href="#composer">✎ Mesaj Merkezi</a><a href="#schedule">◷ Zamanlama</a><a href="#history">▤ Geçmiş</a>
-    </nav><p class="muted">Grup ID<br>{GROUP_ID}</p><p class="muted">SSH tüneli · Yerel erişim</p></aside>
-    <main id="overview"><h1>Mesaj Yönetim Merkezi</h1><div class="muted">Telegram başvuru ve izinli mesaj operasyonları</div>
-    <div class="stats"><div class="stat">Başvurular<strong>{total}</strong></div><div class="stat">Mesaj izni<strong>{consented}</strong></div>
-    <div class="stat">Gönderilen<strong>{sent}</strong></div><div class="stat">Hata<strong>{failed}</strong></div></div>
-    <div class="grid"><div>
-    <section class="panel" id="applicants"><h2>Başvuru Havuzu</h2>
-    <div class="actions"><form method="post" action="/sync"><button>↻ Telegram'dan yenile</button></form>
-    <a class="btn secondary" href="/export.csv">CSV dışa aktar</a></div>
-    <form action="/" class="actions"><input style="flex:1" name="q" value="{esc(q)}" placeholder="Ad, kullanıcı adı veya ID"><button class="secondary">Ara</button></form>
-    <div class="scroll"><table><tr><th>ID</th><th>Ad</th><th>Kullanıcı</th><th>Tarih UTC</th><th>Mesaj izni</th></tr>{rows_html}</table></div>
-    </section>
-    <section class="panel" id="history"><h2>Gönderim Geçmişi</h2><div class="scroll"><table><tr><th>Tarih UTC</th><th>Kullanıcı ID</th><th>Durum</th><th>Detay</th></tr>{history_html}</table></div></section>
-    </div><div>
-    <section class="panel" id="composer"><h2>Mesaj Editörü</h2>
-    <form method="post" action="/draft"><textarea name="body" required maxlength="4096" placeholder="Yeni mesaj şablonu yaz..."></textarea>
-    <div class="actions"><button>Taslağı kaydet</button></div></form>
-    <div class="hint">Taslak kaydetmek mesaj göndermez. Kullanıcılar özel sohbette <b>ONAY</b> yazarak izin verir; <b>İPTAL</b> ile geri alır.</div>
-    <h2 style="margin-top:24px">Son Taslaklar</h2>{drafts_html}</section>
-    <section class="panel"><h2>Test Mesajı</h2><p class="muted">Güvenli test: yalnızca kendi Telegram Kayıtlı Mesajlar sohbetine gönderilir.</p>
-    <form method="post" action="/test"><textarea name="body" required maxlength="4096" placeholder="Test mesajı"></textarea>
-    <div class="actions"><button>Test gönder</button></div></form></section>
-    <section class="panel" id="schedule"><h2>Planlı Gönderim</h2>
-    <p class="pill">Durum: {'AKTİF' if active else 'DURDURULDU'}</p>
-    <p class="muted">Her 15 dakikada bir, yalnızca özel sohbette ONAY vermiş başvuru sahiplerine.</p>
-    <form method="post" action="/campaign"><label>Aktif taslak</label><select name="draft_id" required>{options}</select>
-    <p><label>15 dakikalık parti boyutu</label><select name="batch"><option value="15" {'selected' if batch=='15' else ''}>15 kişi</option><option value="20" {'selected' if batch=='20' else ''}>20 kişi</option></select></p>
-    <div class="actions"><button name="action" value="save" class="secondary">Ayarları kaydet</button>
-    <button name="action" value="start">Başlat</button><button name="action" value="stop" class="danger">Durdur</button></div></form>
-    <div class="hint">Telegram gönderimi reddederse tekrar denenmez. FloodWait oluşursa kampanya durdurulur. Uygulama yeniden başlatıldığında kampanya otomatik olarak durur.</div>
-    </section></div></div></main></div></body></html>""")
+    <title>{pages[view]} · Telegram Center</title><style>{STYLE}</style></head><body>
+    <div class="layout"><aside><div class="brand">✦ Telegram <span>Center</span></div>
+    <nav class="nav">{nav}</nav><div class="sidebottom">● Yerel SSH erişimi<br>Grup: {GROUP_ID}</div></aside>
+    <main><div class="top"><div><div class="eyebrow">TELEGRAM OPERATIONS</div><h1>{pages[view]}</h1>
+    <div class="muted">Başvuru ve mesaj operasyonları için kontrol paneli</div></div>
+    <span class="pill {'good' if client and client.is_connected() else 'warn'}">{'● Telegram bağlı' if client and client.is_connected() else '○ Bağlantı yok'}</span></div>
+    {alert}{body}</main></div>
+    <script>
+    function previewImage(input){{let img=document.getElementById('liveImage');if(!img)return;
+      let f=input.files[0];if(!f){{img.style.display='none';return;}}
+      let u=URL.createObjectURL(f);img.onload=()=>URL.revokeObjectURL(u);img.src=u;img.style.display='block';}}
+    </script></body></html>""")
 
 
 @app.post("/sync")
@@ -236,24 +313,63 @@ async def sync():
     return RedirectResponse("/", 303)
 
 
+def save_upload(media: Optional[UploadFile]):
+    if not media or not media.filename:
+        return None
+    allowed = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp"}
+    ext = allowed.get(media.content_type)
+    if not ext:
+        raise HTTPException(400, "Yalnızca JPG, PNG veya WEBP görseller kabul edilir")
+    data = media.file.read(10 * 1024 * 1024 + 1)
+    if len(data) > 10 * 1024 * 1024:
+        raise HTTPException(413, "Görsel 10 MB sınırını aşıyor")
+    signatures = {".jpg": data.startswith(b"\xff\xd8\xff"), ".png": data.startswith(b"\x89PNG\r\n\x1a\n"),
+                  ".webp": data.startswith(b"RIFF") and data[8:12] == b"WEBP"}
+    if not signatures[ext]:
+        raise HTTPException(400, "Dosya biçimi geçersiz")
+    filename = secrets.token_hex(20) + ext
+    destination = UPLOADS / filename
+    with destination.open("xb") as out:
+        out.write(data)
+    destination.chmod(0o600)
+    return filename
+
+
 @app.post("/draft")
-def draft(body: str = Form(...)):
+def draft(body: str = Form(""), media: Optional[UploadFile] = File(None)):
+    if not body.strip() and not (media and media.filename):
+        raise HTTPException(400, "Mesaj metni veya görsel gerekli")
+    filename = save_upload(media)
     with dbconn() as db:
-        db.execute("INSERT INTO drafts(body) VALUES(?)", (body,))
-    return RedirectResponse("/#composer", 303)
+        db.execute("INSERT INTO drafts(body,media) VALUES(?,?)", (body, filename))
+    return RedirectResponse("/?view=composer&notice=Taslak+kaydedildi", 303)
 
 
 @app.post("/test")
-async def test(body: str = Form(...)):
+async def test(body: str = Form(""), draft_id: int = Form(0), media: Optional[UploadFile] = File(None)):
     if not client:
         raise HTTPException(503, "Telegram oturumu aktif değil")
+    filename = None
+    if draft_id:
+        with dbconn() as db:
+            draft_row = db.execute("SELECT body,media FROM drafts WHERE id=?", (draft_id,)).fetchone()
+        if not draft_row:
+            raise HTTPException(404, "Şablon bulunamadı")
+        body, filename = draft_row["body"], draft_row["media"]
+    elif media and media.filename:
+        filename = save_upload(media)
+    if not body.strip() and not filename:
+        raise HTTPException(400, "Mesaj metni veya görsel gerekli")
     try:
-        await client.send_message("me", body)
+        if filename:
+            await client.send_file("me", str(UPLOADS / filename), caption=body)
+        else:
+            await client.send_message("me", body)
     except Exception as e:
         raise HTTPException(502, f"Test başarısız: {type(e).__name__}")
     with dbconn() as db:
         log(db, 0, "test", "Saved Messages")
-    return RedirectResponse("/#history", 303)
+    return RedirectResponse("/?view=test&notice=Test+mesajı+gönderildi", 303)
 
 
 @app.post("/campaign")
@@ -271,7 +387,7 @@ def campaign(action: str = Form(...), draft_id: int = Form(...), batch: int = Fo
             save_setting(db, "enabled", "1")
         elif action == "stop":
             save_setting(db, "enabled", "0")
-    return RedirectResponse("/#schedule", 303)
+    return RedirectResponse("/?view=campaigns", 303)
 
 
 @app.get("/export.csv")
