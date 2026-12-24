@@ -3,3 +3,4 @@ uvicorn[standard]
 telethon
 python-dotenv
 python-multipart
+APScheduler>=3.10,<4
